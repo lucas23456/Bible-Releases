@@ -1,0 +1,64 @@
+name: Transfer desktop 1.0.5
+on:
+  push:
+    branches: [codex/transfer-desktop-105]
+permissions:
+  contents: write
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DOWNLOADS: ${{ secrets.DESKTOP_105_DOWNLOADS }}
+    steps:
+      - name: Transfer validated installers to the draft
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, subprocess, sys
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          from urllib.parse import urlparse
+          
+          repo = 'lucas23456/Bible-Releases'
+          release = '494376140'
+          assert os.environ['GITHUB_REPOSITORY'] == repo
+          destination = f'repos/{repo}/releases/{release}'
+          draft = json.loads(subprocess.check_output(['gh', 'api', destination]))
+          assert draft['draft'] and draft['tag_name'] == 'v1.0.5'
+          files = json.loads(os.environ['DOWNLOADS'])
+          assert {f['name'] for f in files} == {'Bible-1.0.5-arm64.dmg','Bible-1.0.5-x64.dmg','Bible-Setup-1.0.5.exe','Bible-Setup-1.0.5.exe.blockmap','latest.yml'}
+          
+          def download(file):
+              assert urlparse(file['url']).hostname == 'release-assets.githubusercontent.com'
+              path = Path(file['name'])
+              result = subprocess.run(['curl','--fail','--silent','--retry','4','--retry-all-errors','--max-time','360','-o',str(path),file['url']])
+              if result.returncode:
+                  sys.exit(f"Download failed for {path.name} with curl exit {result.returncode}")
+              with path.open('rb') as stream:
+                  digest = 'sha256:' + hashlib.file_digest(stream,'sha256').hexdigest()
+              assert path.stat().st_size == file['size'] and digest == file['digest'], path.name
+              return file
+          
+          with ThreadPoolExecutor(5) as pool:
+              files = list(pool.map(download, files))
+          
+          def upload(file):
+              existing = next((a for a in draft['assets'] if a['name']==file['name']),None)
+              if existing and existing['state']=='uploaded':
+                  assert existing['digest']==file['digest'] and existing['size']==file['size']
+                  print('Verified existing',file['name'],flush=True)
+                  return
+              if existing:
+                  assert existing['state']=='starter' and not existing['digest']
+                  subprocess.run(['gh','api','-X','DELETE',f"repos/{repo}/releases/assets/{existing['id']}"],check=True)
+              url = f"https://uploads.github.com/repos/{repo}/releases/{release}/assets?name={file['name']}"
+              response = subprocess.run(['curl','--silent','--show-error','--fail','--max-time','720','-H',f"Authorization: Bearer {os.environ['GH_TOKEN']}",'-H','Content-Type: application/octet-stream','--data-binary','@'+file['name'],url],capture_output=True,check=True)
+              asset = json.loads(response.stdout)
+              assert asset['state']=='uploaded' and asset['digest']==file['digest'] and asset['size']==file['size']
+              print('Verified uploaded',file['name'],flush=True)
+          
+          with ThreadPoolExecutor(3) as pool:
+              list(pool.map(upload, files))
+          PY
